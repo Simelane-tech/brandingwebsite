@@ -1,18 +1,23 @@
 const {
   ADMIN_EMAIL, FROM_EMAIL,
-  applyCors, isRateLimited, getBody, sendMailSafe,
-  sanitizeField, isValidEmail,
+  applyCors, isTrustedOrigin, isValidFormRequest, isValidPayload, isRateLimited, getBody, sendMailSafe,
+  sanitizeField, isValidEmail, verifyTurnstileToken,
   contactAdminHtml, contactAutoReplyHtml
 } = require('./_lib/mail-core');
 
 module.exports = async (req, res) => {
   applyCors(req, res);
-  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (req.method === 'OPTIONS') return isTrustedOrigin(req) ? res.status(204).end() : res.status(403).end();
   if (req.method !== 'POST') return res.status(405).json({ success: false, message: 'Method not allowed.' });
+  if (!isValidFormRequest(req)) return res.status(403).json({ success: false, message: 'Request not allowed.' });
   if (isRateLimited(req)) return res.status(429).json({ success: false, message: 'Too many requests. Please try again later.' });
 
   try {
     const body = getBody(req);
+    if (!isValidPayload(body, { name: 150, email: 254, phone: 40, service: 150, message: 5000, website: 200, turnstileToken: 2048 })) {
+      return res.status(400).json({ success: false, message: 'Invalid form data.' });
+    }
+    if (body.website.trim()) return res.status(200).json({ success: true, message: 'Message sent! We will reply within 24 hours.' });
     let name = sanitizeField(body.name, 150);
     let email = sanitizeField(body.email, 254);
     let phone = sanitizeField(body.phone, 40);
@@ -24,6 +29,9 @@ module.exports = async (req, res) => {
     }
     if (!isValidEmail(email)) {
       return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+    if (!(await verifyTurnstileToken(body.turnstileToken, req, 'contact'))) {
+      return res.status(403).json({ success: false, message: 'Security check failed. Please try again.' });
     }
 
     // Sent concurrently (not one-after-another) so both emails have the best

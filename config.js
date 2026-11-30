@@ -16,3 +16,6 @@
 //   window.BENTOKS_API_BASE_URL = 'https://your-api.onrender.com';
 //
 window.BENTOKS_API_BASE_URL = '';
+
+// Set the public site key from the Cloudflare Turnstile dashboard.
+window.BENTOKS_TURNSTILE_SITE_KEY = '';

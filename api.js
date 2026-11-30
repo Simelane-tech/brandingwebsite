@@ -20,6 +20,82 @@
     return '/api';
   }
   const API_BASE_URL = getApiBaseUrl();
+  const TURNSTILE_SITE_KEY = typeof window.BENTOKS_TURNSTILE_SITE_KEY === 'string'
+    ? window.BENTOKS_TURNSTILE_SITE_KEY.trim()
+    : '';
+  let turnstileScriptPromise;
+
+  function loadTurnstile() {
+    if (window.turnstile) return Promise.resolve(window.turnstile);
+    if (turnstileScriptPromise) return turnstileScriptPromise;
+    turnstileScriptPromise = new Promise((resolve, reject) => {
+      let script = document.querySelector('script[data-bentoks-turnstile]');
+      const onLoad = () => window.turnstile
+        ? window.turnstile.ready(() => resolve(window.turnstile))
+        : reject(new Error('Turnstile failed to initialize.'));
+      const onError = () => reject(new Error('Turnstile could not be loaded.'));
+      if (!script) {
+        script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.dataset.bentoksTurnstile = 'true';
+      }
+      script.addEventListener('load', onLoad, { once: true });
+      script.addEventListener('error', onError, { once: true });
+      if (!script.isConnected) document.head.appendChild(script);
+    });
+    return turnstileScriptPromise;
+  }
+
+  function setupTurnstile(container, action, insertBeforeSelector) {
+    if (!container || !TURNSTILE_SITE_KEY || container.dataset.turnstileStarted) return;
+    container.dataset.turnstileStarted = 'true';
+    const widget = document.createElement('div');
+    widget.className = 'my-4';
+    widget.setAttribute('aria-label', 'Security verification');
+    const anchor = insertBeforeSelector
+      ? container.querySelector(insertBeforeSelector)
+      : container.querySelector('button[type="submit"]') || container.lastElementChild;
+    if (anchor) container.insertBefore(widget, anchor);
+    else container.appendChild(widget);
+
+    loadTurnstile().then(turnstile => {
+      container.dataset.turnstileWidgetId = turnstile.render(widget, {
+        sitekey: TURNSTILE_SITE_KEY,
+        action,
+        callback: token => { container.dataset.turnstileToken = token; },
+        'expired-callback': () => { delete container.dataset.turnstileToken; },
+        'error-callback': () => {
+          delete container.dataset.turnstileToken;
+          showToast('Security verification could not load. Please refresh and try again.', 'error');
+        }
+      });
+    }).catch(() => {
+      container.dataset.turnstileFailed = 'true';
+      showToast('Security verification could not load. Please refresh and try again.', 'error');
+    });
+  }
+
+  function getTurnstileToken(container) {
+    if (container && container.dataset.turnstileToken) return container.dataset.turnstileToken;
+    if (!TURNSTILE_SITE_KEY) {
+      showToast('Security verification is not configured yet. Please contact the site administrator.', 'error');
+    } else if (container && container.dataset.turnstileFailed) {
+      showToast('Security verification could not load. Please refresh and try again.', 'error');
+    } else {
+      showToast('Please complete the security check before submitting.', 'warn');
+    }
+    return '';
+  }
+
+  function resetTurnstile(container) {
+    if (!container) return;
+    delete container.dataset.turnstileToken;
+    if (container.dataset.turnstileWidgetId && window.turnstile) {
+      window.turnstile.reset(container.dataset.turnstileWidgetId);
+    }
+  }
 
   // =============================================
   // TOAST NOTIFICATIONS
@@ -50,9 +126,16 @@
       transform:translateX(450px); opacity:0;
       transition:all .4s cubic-bezier(.2,.9,.3,1.2);
       white-space:pre-wrap; word-wrap:break-word;`;
-    toast.innerHTML = `<div style="display:flex; align-items:flex-start; gap:12px;">
-      <div style="font-size:20px; line-height:1.2; flex-shrink:0; margin-top:1px;">${icon[type]||''}</div>
-      <div style="flex:1;">${message.replace(/\n/g,'<br>')}</div></div>`;
+    const iconNode = document.createElement('div');
+    iconNode.style.cssText = 'font-size:20px;line-height:1.2;flex-shrink:0;margin-top:1px;';
+    iconNode.textContent = icon[type] || '';
+    const messageNode = document.createElement('div');
+    messageNode.style.flex = '1';
+    messageNode.textContent = message;
+    const content = document.createElement('div');
+    content.style.cssText = 'display:flex;align-items:flex-start;gap:12px;';
+    content.append(iconNode, messageNode);
+    toast.replaceChildren(content);
     requestAnimationFrame(() => { toast.style.transform = 'translateX(0)'; toast.style.opacity = '1'; });
     clearTimeout(toast._hideTimer);
     toast._hideTimer = setTimeout(() => {
@@ -136,11 +219,15 @@
     const phone   = document.getElementById('contact-phone')   ? document.getElementById('contact-phone').value.trim()   : '';
     const service = document.getElementById('contact-service') ? document.getElementById('contact-service').value       : '';
     const message = document.getElementById('contact-message') ? document.getElementById('contact-message').value.trim() : '';
+    const website = form.querySelector('[name="website"]') ? form.querySelector('[name="website"]').value : '';
     if (!name || !email || !message) { showToast('Please fill in NAME, EMAIL, and MESSAGE first.', 'warn'); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
+    const turnstileToken = getTurnstileToken(form);
+    if (!turnstileToken) return;
     setButtonLoading(btn, true, 'Sending message...');
-    const r = await callApi('/contact', { name, email, phone, service, message }, 'Contact form');
+    const r = await callApi('/contact', { name, email, phone, service, message, website, turnstileToken }, 'Contact form');
     setButtonLoading(btn, false);
+    resetTurnstile(form);
     if (r.ok) {
       form.classList.add('hidden');
       const ok = document.getElementById('contact-success');
@@ -165,15 +252,20 @@
     const deadline = document.getElementById('quote-deadline') ? document.getElementById('quote-deadline').value.trim() : '';
     const budget   = document.getElementById('quote-budget')   ? document.getElementById('quote-budget').value.trim()   : '';
     const details  = document.getElementById('quote-details')  ? document.getElementById('quote-details').value.trim()  : '';
+    const website  = document.getElementById('quote-website')  ? document.getElementById('quote-website').value : '';
     if (!name || !email || !phone || !service || !details) {
       showToast('Please fill in all REQUIRED fields:\n\n• Name\n• Email\n• Phone / WhatsApp\n• Service Required\n• Project Description', 'warn');
       if (typeof goToQuoteStep === 'function') goToQuoteStep(2);
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
+    const quoteStep = document.getElementById('quote-step-2');
+    const turnstileToken = getTurnstileToken(quoteStep);
+    if (!turnstileToken) return;
     setButtonLoading(btn, true, 'Submitting request...');
-    const r = await callApi('/quote', { name, company, email, phone, service, quantity, deadline, budget, details }, 'Quote request');
+    const r = await callApi('/quote', { name, company, email, phone, service, quantity, deadline, budget, details, website, turnstileToken }, 'Quote request');
     setButtonLoading(btn, false);
+    resetTurnstile(quoteStep);
     if (r.ok) {
       const ref = (r.data && r.data.reference) || ('BNT-' + Date.now().toString().slice(-6));
       const thankNameEl = document.getElementById('quote-thank-name');
@@ -198,11 +290,15 @@
     const emailInput = form.querySelector('input[type="email"]');
     const btn = form.querySelector('button[type="submit"]') || form.querySelector('button');
     const email = emailInput ? emailInput.value.trim() : '';
+    const website = form.querySelector('[name="website"]') ? form.querySelector('[name="website"]').value : '';
     if (!email) { showToast('Please enter your email address.', 'warn'); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
+    const turnstileToken = getTurnstileToken(form);
+    if (!turnstileToken) return;
     setButtonLoading(btn, true, 'Subscribing...');
-    const r = await callApi('/subscribe', { email }, 'Newsletter subscription');
+    const r = await callApi('/subscribe', { email, website, turnstileToken }, 'Newsletter subscription');
     setButtonLoading(btn, false);
+    resetTurnstile(form);
     if (r.ok) {
       form.classList.add('hidden');
       const parent = form.parentElement;
@@ -218,11 +314,27 @@
   // =============================================
   // AUTO-ATTACH TO FOOTER NEWSLETTER FORMS
   // =============================================
+  function addHoneypot(form) {
+    if (form.querySelector('[name="website"]')) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = 'website';
+    input.autocomplete = 'off';
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    input.style.cssText = 'position:absolute;left:-10000px;width:1px;height:1px;';
+    form.appendChild(input);
+  }
   function attachListeners() {
+    const contactForm = document.getElementById('contact-form');
+    if (contactForm) setupTurnstile(contactForm, 'contact');
     document.querySelectorAll('footer form, [data-newsletter-form]').forEach(f => {
+      addHoneypot(f);
+      setupTurnstile(f, 'subscribe');
       if (!f._apiBound) { f._apiBound = true; f.addEventListener('submit', (e) => submitNewsletterSubscribe(e, f)); }
     });
   }
+  window.setupQuoteTurnstile = () => setupTurnstile(document.getElementById('quote-step-2'), 'quote', '.flex.gap-3.pt-2');
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attachListeners);
   else attachListeners();
   // Also attach again a bit later for dynamic content

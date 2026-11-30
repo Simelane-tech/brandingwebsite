@@ -128,6 +128,7 @@
 
             <div id="quote-step-1">
                 <div class="space-y-4">
+                    <input type="text" id="quote-website" name="website" autocomplete="off" tabindex="-1" aria-hidden="true" style="position:absolute;left:-10000px;width:1px;height:1px;">
                     <h2 class="font-heading font-semibold text-2xl text-[#1A202C] mb-6">YOUR CONTACT INFORMATION</h2>
                     <div><label class="block text-[#1A202C]/40 text-xs tracking-[0.15em] uppercase mb-2">Full Name *</label><input type="text" id="quote-name" required class="w-full bg-[#FFFFFF] border border-[#003399]/8 focus:border-[#003399]/40 text-[#1A202C] placeholder-[#1A202C]/20 text-sm px-4 py-3 outline-none transition-colors" placeholder="Your full name"></div>
                     <div><label class="block text-[#1A202C]/40 text-xs tracking-[0.15em] uppercase mb-2">Company / Organisation</label><input type="text" id="quote-company" class="w-full bg-[#FFFFFF] border border-[#003399]/8 focus:border-[#003399]/40 text-[#1A202C] placeholder-[#1A202C]/20 text-sm px-4 py-3 outline-none transition-colors" placeholder="Company name"></div>
@@ -278,6 +279,7 @@
             document.getElementById('quote-step-2').classList.add('hidden');
             document.getElementById('quote-step-3').classList.add('hidden');
             document.getElementById('quote-step-' + step).classList.remove('hidden');
+            if (step === 2 && typeof window.setupQuoteTurnstile === 'function') window.setupQuoteTurnstile();
             for (let i = 1; i <=3; i++) {
                 const indicator = document.getElementById('step-' + i + '-indicator');
                 const wrapper = document.getElementById('step-' + i + '-wrapper');

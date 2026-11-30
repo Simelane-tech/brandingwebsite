@@ -4,5 +4,15 @@
   "private": true,
   "engines": {
     "node": ">=20"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.22.3",
+    "express-rate-limit": "^8.2.1",
+    "helmet": "^8.1.0",
+    "nodemailer": "^10.6.2"
+  },
+  "overrides": {
+    "qs": "^6.17.1"
   }
 }

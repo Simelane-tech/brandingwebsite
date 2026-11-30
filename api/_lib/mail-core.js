@@ -65,32 +65,69 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 function sanitizeField(val, maxLen) {
-  if (val === undefined || val === null) return '';
-  return String(val).replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen || 500);
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen || 500);
+}
+function isValidPayload(body, limits) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.getPrototypeOf(body) !== Object.prototype) return false;
+  return Object.entries(body).every(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(limits, key) && typeof value === 'string' && value.length <= limits[key]
+  );
 }
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function isValidEmail(email) {
   return typeof email === 'string' && email.length <= 254 && EMAIL_RE.test(email);
 }
+const TURNSTILE_SECRET_KEY = cleanEnv(process.env.TURNSTILE_SECRET_KEY);
+async function verifyTurnstileToken(token, req, expectedAction) {
+  if (!TURNSTILE_SECRET_KEY || typeof token !== 'string' || token.length < 1 || token.length > 2048) return false;
+  let expectedHostname;
+  try { expectedHostname = new URL(req.headers.origin).hostname; } catch (_) { return false; }
+  try {
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ secret: TURNSTILE_SECRET_KEY, response: token }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) return false;
+    const result = await response.json();
+    return result.success === true && result.action === expectedAction && result.hostname === expectedHostname;
+  } catch (_) {
+    return false;
+  }
+}
 
 // ---- CORS -------------------------------------------------------
-// Mirrors server.js: reflect only explicitly allowed origins, never send
-// credentials. ALLOWED_ORIGINS is a comma-separated list, or "*" for any
-// origin (safe here since credentials are never used).
-const allowedOriginsRaw = cleanEnv(process.env.ALLOWED_ORIGINS, '*');
+// Same-origin requests are allowed by default; split frontends must be listed
+// explicitly in ALLOWED_ORIGINS. Wildcard origins are intentionally rejected.
+const allowedOriginsRaw = cleanEnv(process.env.ALLOWED_ORIGINS);
 const allowedOrigins = allowedOriginsRaw.split(',').map(s => s.trim()).filter(Boolean);
-const allowAllOrigins = allowedOrigins.includes('*');
+function isTrustedOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin || origin === 'null') return false;
+  if (allowedOrigins.includes(origin)) return true;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  if (!host || !['http', 'https'].includes(proto)) return false;
+  try { return new URL(origin).origin === `${proto}://${host}`; } catch (_) { return false; }
+}
+function isValidFormRequest(req) {
+  const contentType = req.headers['content-type'] || '';
+  const contentLength = Number(req.headers['content-length'] || 0);
+  return isTrustedOrigin(req) && /^application\/json(?:\s*;|$)/i.test(contentType) && contentLength <= 16 * 1024;
+}
 function applyCors(req, res) {
   const origin = req.headers.origin;
-  if (!origin || allowAllOrigins || allowedOrigins.includes(origin)) {
-    res.setHeader('Access-Control-Allow-Origin', origin || '*');
-  }
+  if (isTrustedOrigin(req)) res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', "base-uri 'self'; frame-ancestors 'none'; form-action 'self'; object-src 'none'");
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 }
 
 // ---- best-effort in-memory rate limiting ---------------------------
@@ -107,6 +144,12 @@ function isRateLimited(req, max = 10, windowMs = 15 * 60 * 1000) {
   const now = Date.now();
   const entry = hits.get(ip);
   if (!entry || now - entry.start > windowMs) {
+    if (!entry && hits.size >= 5000) {
+      for (const [key, value] of hits) {
+        if (now - value.start > windowMs) hits.delete(key);
+      }
+      if (hits.size >= 5000) hits.delete(hits.keys().next().value);
+    }
     hits.set(ip, { start: now, count: 1 });
     return false;
   }
@@ -118,7 +161,7 @@ function isRateLimited(req, max = 10, windowMs = 15 * 60 * 1000) {
 // Vercel's Node runtime usually parses JSON bodies into req.body already,
 // but this guards against edge cases (empty body, string body).
 function getBody(req) {
-  if (req.body && typeof req.body === 'object') return req.body;
+  if (req.body && typeof req.body === 'object' && !Array.isArray(req.body) && Object.getPrototypeOf(req.body) === Object.prototype) return req.body;
   if (typeof req.body === 'string' && req.body.trim()) {
     try { return JSON.parse(req.body); } catch (e) { return {}; }
   }
@@ -174,7 +217,7 @@ async function sendMailSafe(opts, label) {
       const currentTransporter = buildTransporter(modes[i]);
       try {
         const info = await currentTransporter.sendMail(opts);
-        console.log(`[${label}] OK -> ${opts.to}${info.messageId ? ' id ' + info.messageId.slice(0, 25) : ''}`);
+        console.log(`[${label}] OK${info.messageId ? ' id ' + info.messageId.slice(0, 25) : ''}`);
         return true;
       } finally {
         try { currentTransporter.close(); } catch (_) {}
@@ -277,8 +320,8 @@ function newsletterAutoReplyHtml(siteUrl) {
 module.exports = {
   ADMIN_EMAIL, FROM_EMAIL,
   getEmailStatus: () => ({ configured: !!(SMTP_USER && SMTP_USER.includes('@') && SMTP_PASS && ADMIN_EMAIL && ADMIN_EMAIL.includes('@')), smtpUserPresent: !!SMTP_USER, smtpPasswordPresent: !!SMTP_PASS, adminEmailPresent: !!ADMIN_EMAIL }),
-  getSiteUrl, escapeHtml, sanitizeField, isValidEmail,
-  applyCors, isRateLimited, getBody, sendMailSafe,
+  getSiteUrl, escapeHtml, sanitizeField, isValidEmail, verifyTurnstileToken,
+  applyCors, isTrustedOrigin, isValidFormRequest, isValidPayload, isRateLimited, getBody, sendMailSafe,
   contactAdminHtml, contactAutoReplyHtml,
   quoteAdminHtml, quoteAutoReplyHtml,
   newsletterAdminHtml, newsletterAutoReplyHtml

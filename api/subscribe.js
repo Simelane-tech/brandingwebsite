@@ -1,22 +1,30 @@
 const {
   ADMIN_EMAIL, FROM_EMAIL,
-  applyCors, isRateLimited, getBody, sendMailSafe,
-  sanitizeField, isValidEmail, getSiteUrl,
+  applyCors, isTrustedOrigin, isValidFormRequest, isValidPayload, isRateLimited, getBody, sendMailSafe,
+  sanitizeField, isValidEmail, getSiteUrl, verifyTurnstileToken,
   newsletterAdminHtml, newsletterAutoReplyHtml
 } = require('./_lib/mail-core');
 
 module.exports = async (req, res) => {
   applyCors(req, res);
-  if (req.method === 'OPTIONS') return res.status(204).end();
+  if (req.method === 'OPTIONS') return isTrustedOrigin(req) ? res.status(204).end() : res.status(403).end();
   if (req.method !== 'POST') return res.status(405).json({ success: false, message: 'Method not allowed.' });
+  if (!isValidFormRequest(req)) return res.status(403).json({ success: false, message: 'Request not allowed.' });
   if (isRateLimited(req)) return res.status(429).json({ success: false, message: 'Too many requests. Please try again later.' });
 
   try {
     const body = getBody(req);
+    if (!isValidPayload(body, { email: 254, website: 200, turnstileToken: 2048 })) {
+      return res.status(400).json({ success: false, message: 'Invalid form data.' });
+    }
+    if (body.website.trim()) return res.status(200).json({ success: true, message: 'Subscribed! Thank you for joining our newsletter.' });
     let email = sanitizeField(body.email, 254);
 
     if (!email || !isValidEmail(email)) {
       return res.status(400).json({ success: false, message: 'Valid email address is required.' });
+    }
+    if (!(await verifyTurnstileToken(body.turnstileToken, req, 'subscribe'))) {
+      return res.status(403).json({ success: false, message: 'Security check failed. Please try again.' });
     }
 
     const [toAdmin, toClient] = await Promise.all([
@@ -37,7 +45,7 @@ module.exports = async (req, res) => {
     ]);
 
     if (!toAdmin || !toClient) {
-      return res.status(500).json({ success: false, message: `Subscription could not be processed. Please try again or email ${ADMIN_EMAIL}.` });
+      return res.status(500).json({ success: false, message: 'Subscription could not be processed. Please try again later.' });
     }
     res.status(200).json({ success: true, message: 'Subscribed! Thank you for joining our newsletter.' });
   } catch (err) {

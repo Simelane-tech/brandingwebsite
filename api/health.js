@@ -8,12 +8,6 @@ module.exports = (req, res) => {
   return res.status(email.configured ? 200 : 503).json({
     status: email.configured ? 'ok' : 'degraded',
     service: 'Website Email API',
-    email: {
-      configured: email.configured,
-      smtpUserPresent: email.smtpUserPresent,
-      smtpPasswordPresent: email.smtpPasswordPresent,
-      adminEmailPresent: email.adminEmailPresent
-    },
     timestamp: new Date().toISOString()
   });
 };

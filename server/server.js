@@ -33,7 +33,6 @@ Object.keys(manualEnv).forEach(k => { process.env[k] = manualEnv[k]; });
 
 const express = require('express');
 const nodemailer = require('nodemailer');
-const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
@@ -61,12 +60,37 @@ function escapeHtml(str) {
 // Strips characters that could be used for email header injection
 // (CRLF injection into "to"/"subject"/etc.) and enforces a max length.
 function sanitizeField(val, maxLen) {
-  if (val === undefined || val === null) return '';
-  return String(val).replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen || 500);
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen || 500);
+}
+function isValidPayload(body, limits) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.getPrototypeOf(body) !== Object.prototype) return false;
+  return Object.entries(body).every(([key, value]) =>
+    Object.prototype.hasOwnProperty.call(limits, key) && typeof value === 'string' && value.length <= limits[key]
+  );
 }
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 function isValidEmail(email) {
   return typeof email === 'string' && email.length <= 254 && EMAIL_RE.test(email);
+}
+const TURNSTILE_SECRET_KEY = cleanEnv(process.env.TURNSTILE_SECRET_KEY);
+async function verifyTurnstileToken(token, req, expectedAction) {
+  if (!TURNSTILE_SECRET_KEY || typeof token !== 'string' || token.length < 1 || token.length > 2048) return false;
+  let expectedHostname;
+  try { expectedHostname = new URL(req.get('origin')).hostname; } catch (_) { return false; }
+  try {
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ secret: TURNSTILE_SECRET_KEY, response: token }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) return false;
+    const result = await response.json();
+    return result.success === true && result.action === expectedAction && result.hostname === expectedHostname;
+  } catch (e) {
+    return false;
+  }
 }
 
 // ============================================
@@ -127,30 +151,50 @@ app.use(helmet({
   contentSecurityPolicy: false, // the frontend uses inline styles/scripts; CSP would need a full audit of index.html etc. to enable safely
   crossOriginEmbedderPolicy: false
 }));
+app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', "base-uri 'self'; frame-ancestors 'none'; form-action 'self'; object-src 'none'");
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
 
 // CORS: reflect ONLY explicitly allowed origins. Previously this was
 // `{ origin: true, credentials: true }`, which reflects *any* requesting
 // origin and allows credentials — that combination lets any website make
 // authenticated cross-site requests against this API. The frontend never
 // sends credentials, so credentials are disabled, and origins are locked
-// down via ALLOWED_ORIGINS in .env (comma-separated list, or "*" for local dev).
-const allowedOriginsRaw = cleanEnv(process.env.ALLOWED_ORIGINS, '*');
+// down via ALLOWED_ORIGINS in .env (comma-separated exact frontend origins).
+const allowedOriginsRaw = cleanEnv(process.env.ALLOWED_ORIGINS);
 const allowedOrigins = allowedOriginsRaw.split(',').map(s => s.trim()).filter(Boolean);
-const allowAllOrigins = allowedOrigins.includes('*');
-app.use(cors({
-  origin: function (origin, callback) {
-    // Allow non-browser requests (curl, server-to-server, health checks) with no Origin header
-    if (!origin || allowAllOrigins || allowedOrigins.includes(origin)) return callback(null, true);
-    return callback(new Error('Not allowed by CORS'));
-  },
-  credentials: false,
-  methods: ['GET', 'POST', 'OPTIONS']
-}));
+function isTrustedOrigin(req) {
+  const origin = req.get('origin');
+  if (!origin || origin === 'null') return false;
+  if (allowedOrigins.includes(origin)) return true;
+  try { return new URL(origin).origin === `${req.protocol}://${req.get('host')}`; } catch (_) { return false; }
+}
+app.use((req, res, next) => {
+  const origin = req.get('origin');
+  if (origin && isTrustedOrigin(req)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+  if (req.method === 'OPTIONS') {
+    return isTrustedOrigin(req) ? res.status(204).end() : res.status(403).end();
+  }
+  next();
+});
+
+function protectFormRequest(req, res, next) {
+  if (!isTrustedOrigin(req)) return res.status(403).json({ success: false, message: 'Request not allowed.' });
+  if (!req.is('application/json')) return res.status(415).json({ success: false, message: 'JSON requests are required.' });
+  if (Number(req.get('content-length') || 0) > 16 * 1024) return res.status(413).json({ success: false, message: 'Request too large.' });
+  next();
+}
 
 // Body size limits: a contact/quote form never needs 10mb. Keeping limits
 // small reduces the blast radius of trivial payload-flooding DoS attempts.
-app.use(express.json({ limit: '100kb' }));
-app.use(express.urlencoded({ extended: true, limit: '100kb' }));
+app.use(express.json({ limit: '16kb' }));
 
 // ============================================
 // STATIC FILE SERVING — deny sensitive paths FIRST
@@ -168,7 +212,11 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.static(path.join(__dirname, '..'), { dotfiles: 'deny' }));
+const staticFiles = express.static(path.join(__dirname, '..'), { dotfiles: 'deny' });
+app.use((req, res, next) => {
+  if (req.path.toLowerCase() === '/api' || req.path.toLowerCase().startsWith('/api/')) return next();
+  staticFiles(req, res, next);
+});
 
 // Rate limiting on the mail-sending endpoints only, to prevent the contact
 // form being used to spam/flood the SMTP account or as an email relay.
@@ -242,7 +290,7 @@ async function sendMailSafe(opts, label) {
     try {
       const t = getTransporter();
       const info = await t.sendMail(opts);
-      console.log(`   ✅ [${label}] OK → ${opts.to}${info.messageId ? ' · ID ' + info.messageId.slice(0,25)+'...' : ''}`);
+      console.log(`   ✅ [${label}] OK${info.messageId ? ' · ID ' + info.messageId.slice(0,25)+'...' : ''}`);
       return true;
     } catch (err) {
       const isSocketClose = err.message && (
@@ -358,9 +406,14 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'Bentoks Investments Email API', mode: lastTransportMode, timestamp: new Date().toISOString() });
 });
 
-app.post('/api/contact', formLimiter, async (req, res) => {
+app.post('/api/contact', protectFormRequest, formLimiter, async (req, res) => {
   console.log('\n📨 POST /api/contact');
   try {
+    const body = req.body || {};
+    if (!isValidPayload(body, { name: 150, email: 254, phone: 40, service: 150, message: 5000, website: 200, turnstileToken: 2048 })) {
+      return res.status(400).json({ success: false, message: 'Invalid form data.' });
+    }
+    if (body.website.trim()) return res.json({ success: true, message: 'Message sent! We will reply within 24 hours.' });
     let { name, email, phone, service, message } = req.body || {};
     name = sanitizeField(name, 150);
     email = sanitizeField(email, 254);
@@ -373,6 +426,9 @@ app.post('/api/contact', formLimiter, async (req, res) => {
     }
     if (!isValidEmail(email)) {
       return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+    if (!(await verifyTurnstileToken(body.turnstileToken, req, 'contact'))) {
+      return res.status(403).json({ success: false, message: 'Security check failed. Please try again.' });
     }
     const toAdmin = await sendMailSafe({
       from: FROM_EMAIL, to: ADMIN_EMAIL, replyTo: email,
@@ -394,9 +450,14 @@ app.post('/api/contact', formLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/quote', formLimiter, async (req, res) => {
+app.post('/api/quote', protectFormRequest, formLimiter, async (req, res) => {
   console.log('\n💰 POST /api/quote');
   try {
+    const body = req.body || {};
+    if (!isValidPayload(body, { name: 150, company: 150, email: 254, phone: 40, service: 150, quantity: 150, deadline: 100, budget: 100, details: 5000, website: 200, turnstileToken: 2048 })) {
+      return res.status(400).json({ success: false, message: 'Invalid form data.' });
+    }
+    if (body.website.trim()) return res.json({ success: true, message: 'Quote request submitted! We will reply within 24 hours.' });
     let { name, company, email, phone, service, quantity, deadline, budget, details } = req.body || {};
     name = sanitizeField(name, 150);
     company = sanitizeField(company, 150);
@@ -413,6 +474,9 @@ app.post('/api/quote', formLimiter, async (req, res) => {
     }
     if (!isValidEmail(email)) {
       return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+    }
+    if (!(await verifyTurnstileToken(body.turnstileToken, req, 'quote'))) {
+      return res.status(403).json({ success: false, message: 'Security check failed. Please try again.' });
     }
     const ref = 'BNT-' + Date.now().toString().slice(-6);
     const toAdmin = await sendMailSafe({
@@ -435,14 +499,21 @@ app.post('/api/quote', formLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/subscribe', formLimiter, async (req, res) => {
+app.post('/api/subscribe', protectFormRequest, formLimiter, async (req, res) => {
   console.log('\n📬 POST /api/subscribe');
   try {
+    const body = req.body || {};
+    if (!isValidPayload(body, { email: 254, website: 200, turnstileToken: 2048 })) {
+      return res.status(400).json({ success: false, message: 'Invalid form data.' });
+    }
+    if (body.website.trim()) return res.json({ success: true, message: 'Subscribed! Thank you for joining our newsletter.' });
     let { email } = req.body || {};
     email = sanitizeField(email, 254);
     if (!email || !isValidEmail(email)) {
-      console.log('   ❌ 400: Invalid/missing email =', email);
       return res.status(400).json({ success: false, message: 'Valid email address is required.' });
+    }
+    if (!(await verifyTurnstileToken(body.turnstileToken, req, 'subscribe'))) {
+      return res.status(403).json({ success: false, message: 'Security check failed. Please try again.' });
     }
     const toAdmin = await sendMailSafe({
       from: FROM_EMAIL, to: ADMIN_EMAIL,
@@ -455,7 +526,7 @@ app.post('/api/subscribe', formLimiter, async (req, res) => {
       html: newsletterAutoReplyHtml(getSiteUrl(req))
     }, 'News→Client');
     if (!toAdmin || !toClient) {
-      return res.status(500).json({ success: false, message: `Subscription could not be processed. Please try again or email ${ADMIN_EMAIL}.` });
+      return res.status(500).json({ success: false, message: 'Subscription could not be processed. Please try again later.' });
     }
     res.json({ success: true, message: 'Subscribed! Thank you for joining our newsletter.' });
   } catch (err) {
@@ -493,8 +564,7 @@ const server = app.listen(PORT, () => {
   console.log('  📡 Port    : ' + PORT);
   console.log('  🌐 Website : http://localhost:' + PORT + '/index.html');
   console.log('  💓 Health  : http://localhost:' + PORT + '/api/health');
-  console.log('  🔌 SMTP    : ' + SMTP_USER + ' (' + lastTransportMode + ')');
-  console.log('  📥 Admin → : ' + ADMIN_EMAIL);
+  console.log('  🔌 SMTP    : ' + (SMTP_PASS ? 'configured' : 'not configured'));
   console.log('═'.repeat(68) + '\n');
   if (!SMTP_PASS || SMTP_PASS === 'your_gmail_app_password_here') {
     console.log('  ⚠️  SMTP_PASS not configured — create at https://myaccount.google.com/apppasswords\n');
