@@ -4,7 +4,7 @@
   "private": true,
   "description": "Bentoks Investments website + Vercel serverless API (contact/quote/newsletter forms). For traditional Node hosting instead of Vercel, deploy the /server folder (Express) separately.",
   "engines": {
-    "node": ">=20"
+    "node": "22.x"
   },
   "dependencies": {
     "nodemailer": "^10.6.2"
