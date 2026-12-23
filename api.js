@@ -26,12 +26,11 @@
   let turnstileScriptPromise;
 
   function loadTurnstile() {
-    if (window.turnstile) return Promise.resolve(window.turnstile);
     if (turnstileScriptPromise) return turnstileScriptPromise;
     turnstileScriptPromise = new Promise((resolve, reject) => {
       let script = document.querySelector('script[data-bentoks-turnstile]');
       const onLoad = () => window.turnstile
-        ? window.turnstile.ready(() => resolve(window.turnstile))
+        ? resolve(window.turnstile)
         : reject(new Error('Turnstile failed to initialize.'));
       const onError = () => reject(new Error('Turnstile could not be loaded.'));
       if (!script) {
