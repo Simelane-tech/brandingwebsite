@@ -40,12 +40,18 @@
     else window.addEventListener('load', resolve, { once: true });
   });
 
+  var turnstileReady = !window.BENTOKS_TURNSTILE_SITE_KEY
+    ? Promise.resolve()
+    : new Promise(function (resolve) {
+      window.addEventListener('bentoks:turnstile-ready', resolve, { once: true });
+    });
+
   var safetyTimeout = new Promise(function (resolve) {
     setTimeout(resolve, MAX_MS);
   });
 
   Promise.race([
-    Promise.all([fontsReady, windowReady]),
+    Promise.all([fontsReady, windowReady, turnstileReady]),
     safetyTimeout
   ]).then(hide);
 })();

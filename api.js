@@ -24,6 +24,17 @@
     ? window.BENTOKS_TURNSTILE_SITE_KEY.trim()
     : '';
   let turnstileScriptPromise;
+  let initialTurnstileWidgets = 0;
+  let initialTurnstileWidgetsReady = 0;
+
+  function markInitialTurnstileReady(container) {
+    if (container.dataset.turnstileInitialReady) return;
+    container.dataset.turnstileInitialReady = 'true';
+    initialTurnstileWidgetsReady++;
+    if (initialTurnstileWidgetsReady === initialTurnstileWidgets) {
+      window.dispatchEvent(new Event('bentoks:turnstile-ready'));
+    }
+  }
 
   function loadTurnstile() {
     if (turnstileScriptPromise) return turnstileScriptPromise;
@@ -50,8 +61,8 @@
   function setupTurnstile(container, action, insertBeforeSelector) {
     if (!container || !TURNSTILE_SITE_KEY || container.dataset.turnstileStarted) return;
     container.dataset.turnstileStarted = 'true';
+    initialTurnstileWidgets++;
     const widget = document.createElement('div');
-    widget.className = 'my-4';
     widget.setAttribute('aria-label', 'Security verification');
     const anchor = insertBeforeSelector
       ? container.querySelector(insertBeforeSelector)
@@ -63,29 +74,62 @@
       container.dataset.turnstileWidgetId = turnstile.render(widget, {
         sitekey: TURNSTILE_SITE_KEY,
         action,
-        callback: token => { container.dataset.turnstileToken = token; },
+        execution: 'render',
+        appearance: 'interaction-only',
+        callback: token => {
+          delete container.dataset.turnstileFailed;
+          container.dataset.turnstileToken = token;
+          markInitialTurnstileReady(container);
+          const waiters = container._turnstileTokenWaiters || [];
+          container._turnstileTokenWaiters = [];
+          waiters.forEach(resolve => resolve(token));
+        },
         'expired-callback': () => { delete container.dataset.turnstileToken; },
         'error-callback': () => {
           delete container.dataset.turnstileToken;
+          container.dataset.turnstileFailed = 'true';
+          markInitialTurnstileReady(container);
+          const waiters = container._turnstileTokenWaiters || [];
+          container._turnstileTokenWaiters = [];
+          waiters.forEach(resolve => resolve(''));
           showToast('Security verification could not load. Please refresh and try again.', 'error');
         }
       });
     }).catch(() => {
       container.dataset.turnstileFailed = 'true';
+      markInitialTurnstileReady(container);
+      const waiters = container._turnstileTokenWaiters || [];
+      container._turnstileTokenWaiters = [];
+      waiters.forEach(resolve => resolve(''));
       showToast('Security verification could not load. Please refresh and try again.', 'error');
     });
   }
 
-  function getTurnstileToken(container) {
-    if (container && container.dataset.turnstileToken) return container.dataset.turnstileToken;
+  async function getTurnstileToken(container) {
     if (!TURNSTILE_SITE_KEY) {
       showToast('Security verification is not configured yet. Please contact the site administrator.', 'error');
-    } else if (container && container.dataset.turnstileFailed) {
-      showToast('Security verification could not load. Please refresh and try again.', 'error');
-    } else {
-      showToast('Please complete the security check before submitting.', 'warn');
+      return '';
     }
-    return '';
+    if (!container || container.dataset.turnstileFailed) {
+      showToast('Security verification could not load. Please refresh and try again.', 'error');
+      return '';
+    }
+    if (container.dataset.turnstileToken) return container.dataset.turnstileToken;
+
+    const token = await new Promise(resolve => {
+      const waiters = container._turnstileTokenWaiters || (container._turnstileTokenWaiters = []);
+      const timeout = setTimeout(() => {
+        container._turnstileTokenWaiters = waiters.filter(waiter => waiter !== onToken);
+        resolve('');
+      }, 30000);
+      const onToken = value => {
+        clearTimeout(timeout);
+        resolve(value);
+      };
+      waiters.push(onToken);
+    });
+    if (!token) showToast('Security check is taking too long. Please try again or refresh the page.', 'error');
+    return token;
   }
 
   function resetTurnstile(container) {
@@ -221,9 +265,9 @@
     const website = form.querySelector('[name="website"]') ? form.querySelector('[name="website"]').value : '';
     if (!name || !email || !message) { showToast('Please fill in NAME, EMAIL, and MESSAGE first.', 'warn'); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
-    const turnstileToken = getTurnstileToken(form);
-    if (!turnstileToken) return;
     setButtonLoading(btn, true, 'Sending message...');
+    const turnstileToken = await getTurnstileToken(form);
+    if (!turnstileToken) { setButtonLoading(btn, false); return; }
     const r = await callApi('/contact', { name, email, phone, service, message, website, turnstileToken }, 'Contact form');
     setButtonLoading(btn, false);
     resetTurnstile(form);
@@ -258,13 +302,13 @@
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
-    const quoteStep = document.getElementById('quote-step-2');
-    const turnstileToken = getTurnstileToken(quoteStep);
-    if (!turnstileToken) return;
+    const quoteTurnstile = document.getElementById('quote-turnstile');
     setButtonLoading(btn, true, 'Submitting request...');
+    const turnstileToken = await getTurnstileToken(quoteTurnstile);
+    if (!turnstileToken) { setButtonLoading(btn, false); return; }
     const r = await callApi('/quote', { name, company, email, phone, service, quantity, deadline, budget, details, website, turnstileToken }, 'Quote request');
     setButtonLoading(btn, false);
-    resetTurnstile(quoteStep);
+    resetTurnstile(quoteTurnstile);
     if (r.ok) {
       const ref = (r.data && r.data.reference) || ('BNT-' + Date.now().toString().slice(-6));
       const thankNameEl = document.getElementById('quote-thank-name');
@@ -292,9 +336,9 @@
     const website = form.querySelector('[name="website"]') ? form.querySelector('[name="website"]').value : '';
     if (!email) { showToast('Please enter your email address.', 'warn'); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast('Please enter a valid EMAIL address.', 'warn'); return; }
-    const turnstileToken = getTurnstileToken(form);
-    if (!turnstileToken) return;
     setButtonLoading(btn, true, 'Subscribing...');
+    const turnstileToken = await getTurnstileToken(form);
+    if (!turnstileToken) { setButtonLoading(btn, false); return; }
     const r = await callApi('/subscribe', { email, website, turnstileToken }, 'Newsletter subscription');
     setButtonLoading(btn, false);
     resetTurnstile(form);
@@ -327,13 +371,14 @@
   function attachListeners() {
     const contactForm = document.getElementById('contact-form');
     if (contactForm) setupTurnstile(contactForm, 'contact');
+    if (typeof window.setupQuoteTurnstile === 'function') window.setupQuoteTurnstile();
     document.querySelectorAll('footer form, [data-newsletter-form]').forEach(f => {
       addHoneypot(f);
       setupTurnstile(f, 'subscribe');
       if (!f._apiBound) { f._apiBound = true; f.addEventListener('submit', (e) => submitNewsletterSubscribe(e, f)); }
     });
   }
-  window.setupQuoteTurnstile = () => setupTurnstile(document.getElementById('quote-step-2'), 'quote', '.flex.gap-3.pt-2');
+  window.setupQuoteTurnstile = () => setupTurnstile(document.getElementById('quote-turnstile'), 'quote');
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attachListeners);
   else attachListeners();
   // Also attach again a bit later for dynamic content
