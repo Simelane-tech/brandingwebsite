@@ -78,6 +78,7 @@
         appearance: 'interaction-only',
         callback: token => {
           delete container.dataset.turnstileFailed;
+          delete container.dataset.turnstileRetryLogged;
           container.dataset.turnstileToken = token;
           markInitialTurnstileReady(container);
           const waiters = container._turnstileTokenWaiters || [];
@@ -85,14 +86,14 @@
           waiters.forEach(resolve => resolve(token));
         },
         'expired-callback': () => { delete container.dataset.turnstileToken; },
-        'error-callback': () => {
+        'error-callback': errorCode => {
           delete container.dataset.turnstileToken;
-          container.dataset.turnstileFailed = 'true';
           markInitialTurnstileReady(container);
-          const waiters = container._turnstileTokenWaiters || [];
-          container._turnstileTokenWaiters = [];
-          waiters.forEach(resolve => resolve(''));
-          showToast('Security verification could not load. Please refresh and try again.', 'error');
+          if (!container.dataset.turnstileRetryLogged) {
+            container.dataset.turnstileRetryLogged = 'true';
+            console.warn('[Turnstile] Challenge failed; Cloudflare will retry.', errorCode);
+          }
+          return false;
         }
       });
     }).catch(() => {
@@ -275,7 +276,7 @@
       form.classList.add('hidden');
       const ok = document.getElementById('contact-success');
       if (ok) ok.classList.remove('hidden');
-      showToast('✅ Message sent successfully!\n\nWe will reply to your email within 24 hours.', 'success');
+      showToast('Message sent successfully!\n\nWe will reply to your email within 24 hours.', 'success');
     }
   }
   window.submitContactForm = submitContactForm;
@@ -316,7 +317,7 @@
       const refEl = document.getElementById('quote-ref');
       if (refEl) refEl.textContent = ref;
       if (typeof goToQuoteStep === 'function') goToQuoteStep(3);
-      showToast(`✅ Quote request submitted!\n\nYour reference: ${ref}\nWe'll email your detailed quote within 24 hours.`, 'success');
+      showToast(`Quote request submitted!\n\nYour reference: ${ref}\nWe'll email your detailed quote within 24 hours.`, 'success');
     } else if (typeof goToQuoteStep === 'function') {
       goToQuoteStep(2);
     }
@@ -349,7 +350,7 @@
         let successDiv = parent.querySelector('[id$="success"]') || document.getElementById('newsletter-success');
         if (successDiv) successDiv.classList.remove('hidden');
       }
-      showToast('✅ Subscribed successfully!\n\nThank you for joining our newsletter.', 'success');
+      showToast('Subscribed successfully!\n\nThank you for joining our newsletter.', 'success');
     }
   }
   window.submitNewsletterSubscribe = submitNewsletterSubscribe;
